@@ -8,10 +8,10 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [dependencies]
-# Fiber v0.11.0-rc1
-fiber-lsp-sdk = { git = "https://github.com/nervosnetwork/fiber", rev = "7a61b748d8cc5e55959e41f38a72f1f84916beff" }
-fiber-types = { git = "https://github.com/nervosnetwork/fiber", rev = "7a61b748d8cc5e55959e41f38a72f1f84916beff", features = ["watchtower"] }
-fiber-json-types = { git = "https://github.com/nervosnetwork/fiber", rev = "7a61b748d8cc5e55959e41f38a72f1f84916beff", features = ["conversion", "watchtower"] }
+# Fiber v0.11.0-rc2 plus RootSigner::authorize_hold_invoice (Kaylahray/fiber, transit/v0.11.0-rc2)
+fiber-lsp-sdk = { git = "https://github.com/Kaylahray/fiber", rev = "9843b7f83f02d75cedac4823fcf001f6676a0d3b" }
+fiber-types = { git = "https://github.com/Kaylahray/fiber", rev = "9843b7f83f02d75cedac4823fcf001f6676a0d3b", features = ["watchtower"] }
+fiber-json-types = { git = "https://github.com/Kaylahray/fiber", rev = "9843b7f83f02d75cedac4823fcf001f6676a0d3b", features = ["conversion", "watchtower"] }
 bincode = "1.3.3"
 ckb-types = "1"
 ckb-jsonrpc-types = "1"

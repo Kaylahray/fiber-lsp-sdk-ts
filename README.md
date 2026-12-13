@@ -12,7 +12,7 @@ npm install fiber-lsp-sdk
 
 Node.js apps require Node.js 24 or later.
 
-The SDK in this checkout targets Hosted LSP in [Fiber v0.11.0-rc1](https://github.com/nervosnetwork/fiber/releases/tag/v0.11.0-rc1) for devnet and testnet.
+The SDK in this checkout targets Hosted LSP in [Fiber v0.11.0-rc2](https://github.com/nervosnetwork/fiber/releases/tag/v0.11.0-rc2) for devnet and testnet. Its signer is built from [Kaylahray/fiber `transit/v0.11.0-rc2`](https://github.com/Kaylahray/fiber/tree/transit/v0.11.0-rc2), which is rc2 plus `RootSigner::authorize_hold_invoice` for hold invoices.
 
 ## Quick start
 

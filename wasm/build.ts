@@ -71,7 +71,8 @@ if (source) {
 }
 run('cargo', [
   'build',
-  '--locked',
+  // A local FIBER_SOURCE changes crate versions, so the lock must update.
+  ...(source ? [] : ['--locked']),
   '--manifest-path',
   manifest,
   '--target',
