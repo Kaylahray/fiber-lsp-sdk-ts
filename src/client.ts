@@ -25,6 +25,7 @@ import {
   reconcilePayment,
   rpcNetwork,
   latest,
+  outboundRemovedByRemote,
 } from './verification.js';
 import {
   Mutex,
@@ -102,6 +103,8 @@ export class FiberLspClient {
   private reconnectAt = 0;
   private reconnectDelay = 500;
   private keyGeneration = 0;
+  // When each outgoing TLC was first seen taken back by the LSP (payment hash -> ms).
+  private remoteRefundSeenAt = new Map<string, number>();
   constructor(
     readonly tenantId: string,
     private readonly options: FiberLspOptions,
@@ -953,6 +956,23 @@ export class FiberLspClient {
       await this.action(r, { action: 'cancel', channelId: p.info.channelId, paymentHash: id });
       p.resolution = 'cancel';
       await this.save(r);
+    }
+    // Approve the refund when the LSP has already taken back our outgoing TLC and no preimage
+    // exists (see outboundRemovedByRemote). Wait until it is seen twice, 5 s apart, so a
+    // fulfillment's preimage has time to show. The signer still checks that the full amount comes
+    // back to us.
+    if (!incoming && !p.resolution && !result.payment_preimage && result.status !== 'Success') {
+      if (!outboundRemovedByRemote(c, id)) this.remoteRefundSeenAt.delete(id);
+      else {
+        const seen = this.remoteRefundSeenAt.get(id);
+        if (seen === undefined) this.remoteRefundSeenAt.set(id, this.now());
+        else if (this.now() - seen >= 5000) {
+          await this.action(r, { action: 'cancel', channelId: p.info.channelId, paymentHash: id });
+          p.resolution = 'cancel';
+          this.remoteRefundSeenAt.delete(id);
+          await this.save(r);
+        }
+      }
     }
     if (incoming && ['Cancelled', 'Expired'].includes(result.status) && !p.resolution) {
       await this.action(r, { action: 'cancel', channelId: p.info.channelId, paymentHash: id });

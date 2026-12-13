@@ -275,6 +275,25 @@ export function verifyCloseTransaction(actual: Transaction, expected: Transactio
 // commitment update. It no longer affects balances, so it must not block completing the payment.
 const isLive = (t: { status?: Record<string, string> }) =>
   !['RemoveAckConfirmed'].includes(Object.values(t?.status ?? {})[0] ?? '');
+// Has the LSP already taken back our outgoing TLC for this payment? Fiber marks a hosted payer's
+// payment Failed only after the refund commitment is signed, while the signer signs that refund
+// only once the payment is Failed, so neither side moves. Only the remote side removes an outbound
+// TLC; a fulfilled one shows its preimage in get_payment first, so the caller also requires that
+// there is none.
+const REMOVED_BY_REMOTE = ['RemoteRemoved', 'RemoveWaitPrevAck', 'RemoveWaitAck'];
+export function outboundRemovedByRemote(
+  rawChannel: Record<string, any> | undefined,
+  paymentHash: string,
+): boolean {
+  if (!rawChannel || !Array.isArray(rawChannel.pending_tlcs)) return false;
+  const want = paymentHash.toLowerCase();
+  return rawChannel.pending_tlcs.some(
+    (t: { payment_hash?: string; status?: { Outbound?: string } }) =>
+      typeof t?.payment_hash === 'string' &&
+      t.payment_hash.toLowerCase() === want &&
+      REMOVED_BY_REMOTE.includes(t.status?.Outbound ?? ''),
+  );
+}
 export function reconcilePayment(
   p: PaymentRecord,
   records: RecoverySummary[],
