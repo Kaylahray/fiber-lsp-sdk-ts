@@ -28,6 +28,13 @@ import {
   outboundRemovedByRemote,
 } from './verification.js';
 import {
+  fundWatchtowerTemplate,
+  needsCoin,
+  occupiedCapacity,
+  sameExceptWalletWitnesses,
+  findCommitmentSource,
+} from './watchtower.js';
+import {
   Mutex,
   clone,
   canonical,
@@ -57,6 +64,7 @@ import type {
   NetworkConfig,
   ChainProvider,
   HashAlgorithm,
+  Transaction,
 } from './types.js';
 const TAG = '0xffdc';
 const MAX_INVOICE_DESCRIPTION_BYTES = 639;
@@ -105,6 +113,8 @@ export class FiberLspClient {
   private keyGeneration = 0;
   // When each outgoing TLC was first seen taken back by the LSP (payment hash -> ms).
   private remoteRefundSeenAt = new Map<string, number>();
+  // Next watchtower check per channel (ms).
+  private nextWatchtowerAt = new Map<Hex, number>();
   constructor(
     readonly tenantId: string,
     private readonly options: FiberLspOptions,
@@ -757,6 +767,144 @@ export class FiberLspClient {
     if (this.signingUpdates.get(id) === pushed) this.signingUpdates.delete(id);
     return outcome.type === 'submit';
   }
+  // Watchtower payouts. If the LSP's commitment lands on chain, the LSP's watchtower asks this
+  // tenant to fund and sign the claim of its share (ExternalFundingRequired). Checked about once a
+  // minute per channel, honouring the watchtower's backoff; a failure never blocks the rest.
+  private async processWatchtower(r: TenantRecord): Promise<void> {
+    if (!this.options.watchtower) return;
+    const bindings = JSON.parse(r.signer.session).bindings;
+    for (const o of r.openings) {
+      const id = o.proposal?.channel_id;
+      if (!id || !bindings[id] || o.stage === 'failed') continue;
+      if (this.now() < (this.nextWatchtowerAt.get(id) ?? 0)) continue;
+      this.nextWatchtowerAt.set(id, this.now() + 60_000);
+      try {
+        await this.processWatchtowerChannel(r, id);
+      } catch (error) {
+        this.guard();
+        this.emit(FiberLspEvent.Error, asError(error));
+      }
+    }
+  }
+  private async processWatchtowerChannel(r: TenantRecord, id: Hex): Promise<void> {
+    const result = await this.rpc<{ channel_id: Hex; status: Record<string, any> }>(
+      r,
+      'get_watchtower_signing_status',
+      { channel_id: id },
+    );
+    check(
+      result.channel_id === id,
+      'VERIFICATION',
+      'Watchtower status belongs to a different channel',
+    );
+    const status = result.status;
+    if (status?.type === 'Backoff') {
+      const until = Number(BigInt(status.retry_after_ms));
+      this.nextWatchtowerAt.set(
+        id,
+        Math.min(Math.max(until, this.now() + 60_000), this.now() + 3_600_000),
+      );
+      return;
+    }
+    if (status?.type !== 'ExternalFundingRequired') return;
+    const requestId = String(status.request_id) as Hex;
+    hash(requestId);
+    const previous = r.submissions[requestId];
+    if (previous) {
+      check(
+        previous.channelId === id && previous.statusHash === canonical(status),
+        'VERIFICATION',
+        'Watchtower request ID reused with different content',
+      );
+      if (previous.done) return;
+      await this.rpc(r, 'submit_watchtower_signature', previous.params);
+      previous.done = true;
+      await this.save(r);
+      return;
+    }
+    const expires = Number(BigInt(status.expires_at_ms));
+    if (expires && this.now() >= expires - 5_000) return;
+    const network = r.info.fiberLsp.network;
+    const wallet = await this.wait(this.options.watchtower!());
+    const template = status.content.transaction as Transaction;
+    const required =
+      status.required_expiry_since == null ? null : BigInt(status.required_expiry_since);
+    const usesCoin = needsCoin(template, wallet.lock, required);
+    const coin = usesCoin
+      ? await this.wait(wallet.findCoin(occupiedCapacity(wallet.lock), network))
+      : null;
+    const funded = fundWatchtowerTemplate(template, wallet.lock, required, coin);
+    let tx = funded.transaction;
+    // Which signed commitment this claim spends from, walking back along inputs[0] on our own
+    // chain view.
+    const records = await this.records(r, id);
+    const sourceHash = await findCommitmentSource(
+      tx.inputs[0]!.previous_output,
+      (h) => records.some((x) => x.txHash.toLowerCase() === h.toLowerCase()),
+      (h) => this.chain.getTransaction(h, network),
+    );
+    check(sourceHash, 'VERIFICATION', 'Watchtower claim does not spend a known commitment');
+    const source = records.find((x) => x.txHash.toLowerCase() === sourceHash.toLowerCase())!;
+    const cells = [];
+    for (const input of tx.inputs) {
+      const cell = await this.chain.getLiveCell(input.previous_output, network);
+      check(cell, 'NOT_READY', 'Watchtower input is not live');
+      cells.push({ outPoint: input.previous_output, output: cell.output, data: cell.data });
+    }
+    const checkMaturity = this.options.chain.checkMaturity;
+    check(checkMaturity, 'NOT_READY', 'Chain provider cannot check maturity');
+    const mature = await this.wait(checkMaturity.call(this.options.chain, tx.inputs, network));
+    if (!mature) return;
+    await this.confirm({
+      tenantId: this.tenantId,
+      kind: 'watchtower',
+      channelId: id,
+      details: {
+        requestId,
+        payout: funded.payout,
+        fee: funded.fee,
+        destination: wallet.lock,
+        usesCoin,
+      },
+    });
+    if (funded.additionalInputs.length) {
+      const signed = await this.wait(wallet.signInputs(clone(tx)));
+      check(
+        sameExceptWalletWitnesses(tx, signed),
+        'VERIFICATION',
+        'Wallet changed the watchtower transaction',
+      );
+      tx = signed;
+    }
+    const outcome = await this.action<{ type: string; params?: Record<string, unknown> }>(r, {
+      action: 'watchtower',
+      channelId: id,
+      status,
+      transaction: tx,
+      source: { forRemote: source.forRemote, version: source.version, txHash: source.txHash },
+      destination: wallet.lock,
+      cellDeps: tx.cell_deps,
+      additionalInputs: funded.additionalInputs,
+      fee: toHex(funded.fee),
+      cells,
+      lineageOk: true,
+      maturityOk: mature,
+      medianTime: await this.chainMedianTime(r),
+      now: toHex(this.now()),
+    });
+    if (outcome.type !== 'submit') return;
+    check(outcome.params, 'VERIFICATION', 'Signer returned no submission');
+    r.submissions[requestId] = {
+      channelId: id,
+      params: outcome.params,
+      statusHash: canonical(status),
+      done: false,
+    };
+    await this.save(r);
+    await this.rpc(r, 'submit_watchtower_signature', outcome.params);
+    r.submissions[requestId]!.done = true;
+    await this.save(r);
+  }
   private async findUnknownKeysend(r: TenantRecord, p: PaymentRecord): Promise<void> {
     const tag = (p.request.custom_records as Record<string, string> | undefined)?.[TAG];
     if (!tag) return;
@@ -1162,6 +1310,7 @@ export class FiberLspClient {
     for (const p of r.payments.filter((p) => !p.info.complete))
       await this.refreshPayment(r, p, channels);
     await this.processSignatures(r);
+    await this.processWatchtower(r);
     if (r.revision !== revision) {
       channels = await this.queryChannels(r);
       await this.updateChannels(r, channels);

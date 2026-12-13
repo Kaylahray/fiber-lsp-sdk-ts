@@ -107,6 +107,23 @@ export interface ChainProvider {
   getCell(outPoint: OutPoint, network: NetworkConfig): Promise<Cell | null>;
   /** Trusted CKB chain median time in Unix milliseconds, required for invoice preimage release. */
   getMedianTime?(network: NetworkConfig): Promise<Hex>;
+  /**
+   * True when every input's `since` is already met at the trusted chain tip (relative
+   * epochs counted from the block that created each input). Needed to sign watchtower payouts.
+   */
+  checkMaturity?(inputs: Transaction['inputs'], network: NetworkConfig): Promise<boolean>;
+}
+/** The tenant's own CKB account, where watchtower payouts go. */
+export interface WatchtowerWallet {
+  /** Every payout goes to this lock. */
+  lock: Script;
+  /** One plain CKB cell of `lock` holding at least `minCapacity`, or null. */
+  findCoin(
+    minCapacity: bigint,
+    network: NetworkConfig,
+  ): Promise<{ outPoint: OutPoint; output: CellOutput } | null>;
+  /** Sign only inputs of `lock`; keep the raw transaction and witness[0] unchanged. */
+  signInputs(transaction: Transaction): Promise<Transaction>;
 }
 export interface FundingTerms {
   fundingAmount: bigint;
@@ -248,6 +265,14 @@ interface ConfirmationDetails {
     udtTypeScript: Script | null;
   };
   sign: { requestId: Hex; review?: Readonly<Record<string, unknown>> };
+  /** Claim this tenant's share after the LSP's commitment landed on chain. */
+  watchtower: {
+    requestId: Hex;
+    payout: bigint;
+    fee: bigint;
+    destination: Script;
+    usesCoin: boolean;
+  };
 }
 export type ConfirmationRequest = {
   [Kind in keyof ConfirmationDetails]: {
@@ -303,4 +328,6 @@ export interface FiberLspOptions {
   requestTimeoutMs?: number;
   now?: () => number;
   signingPolicy?: 'auto' | 'manual';
+  /** Where watchtower payouts go. Without it, watchtower requests are left alone. */
+  watchtower?: () => Promise<WatchtowerWallet>;
 }

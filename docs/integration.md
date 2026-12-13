@@ -71,6 +71,7 @@ In Node.js, you can use `MemoryStorage` for temporary tests. To recover state af
 - `getLiveCell` returns the Cell if it is still unspent.
 - `getCell` returns the Cell referenced by a transaction input, even if that Cell has already been spent.
 - `getMedianTime` returns the median block timestamp from a trusted CKB node as a hex string in milliseconds. Apps that receive payments must implement this method. The example reads `median_time` from CKB's `get_blockchain_info` response.
+- `checkMaturity` (optional) returns whether every input's `since` is already met at the chain tip. Apps that claim watchtower payouts must implement this method.
 
 `confirmOperation` uses `request.kind` and `request.details` to show the operation details and returns whether the user approves. If you set `signingPolicy` to `'manual'`, also handle protocol signing requests with `kind: 'sign'`.
 
@@ -190,6 +191,15 @@ The signer authorizes a hold invoice by its hash alone, so until the preimage ar
 ### Close a channel
 
 Once the channel is ready and both sides have settled all pending payments, call `client.closeChannel(channelId)`. Subscribe to `ChannelChanged` or call `listChannels()` periodically to track the closing progress. `closed === true` means the SDK has verified both refunds on chain. The refunds use the scripts approved when the channel was opened.
+
+### Claim payouts from the watchtower
+
+If the LSP's commitment transaction lands on chain, the LSP's watchtower prepares a claim for the tenant's share and asks the tenant to fund and sign it. To let the SDK do this, pass a `watchtower` option to `new fiberlsp({ ... })` and implement `checkMaturity` in your `ChainProvider`:
+
+- `watchtower` returns a `WatchtowerWallet`: the `lock` that receives every payout, `findCoin` to pick one plain CKB Cell of that lock, and `signInputs` to sign only that lock's inputs.
+- `checkMaturity` returns `true` when every input's `since` is already met at the chain tip.
+
+The SDK checks the watchtower about once a minute per channel. It pays the claim to `lock`, takes a 0.001 CKB fee from the payout, and adds one of the tenant's coins when the payout is too small to stand alone or a timed-out payment needs a timestamp input. Before anything is signed, `confirmOperation` receives `request.kind === 'watchtower'` with the payout, fee and destination. The Rust signer then re-checks the template, the commitment it spends from, the balances, the outputs and the fee. Without the `watchtower` option, watchtower requests are left alone. Token (UDT) payouts are not supported yet.
 
 ### Restore a session and release resources
 

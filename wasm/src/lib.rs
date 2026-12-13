@@ -248,6 +248,51 @@ impl ChainVerifier for FundingCell {
     }
 }
 
+// Chain facts for a watchtower payout, resolved by TypeScript from its trusted CKB
+// source just before signing: the live input cells, whether input[0] descends from the named
+// commitment, and whether every input's since is already met at the chain tip.
+struct CheckedChain {
+    cells: Vec<(packed::OutPoint, VerifiedCell)>,
+    lineage: Option<fiber_types::Hash256>,
+    mature: bool,
+    median_time_ms: u64,
+}
+#[async_trait::async_trait(?Send)]
+impl ChainVerifier for CheckedChain {
+    async fn live_cell(&self, point: &packed::OutPoint) -> Result<VerifiedCell, SignerError> {
+        self.cells
+            .iter()
+            .find(|(p, _)| p == point)
+            .map(|(_, cell)| cell.clone())
+            .ok_or_else(|| SignerError::InvalidContent("input cell is not live".into()))
+    }
+    async fn verify_commitment_lineage(
+        &self,
+        source: fiber_types::Hash256,
+        _: &packed::OutPoint,
+    ) -> Result<(), SignerError> {
+        if self.lineage == Some(source) {
+            Ok(())
+        } else {
+            Err(SignerError::InvalidContent(
+                "input does not descend from the commitment".into(),
+            ))
+        }
+    }
+    async fn verify_maturity(&self, _: &[packed::CellInput]) -> Result<(), SignerError> {
+        if self.mature {
+            Ok(())
+        } else {
+            Err(SignerError::InvalidContent(
+                "inputs are not mature yet".into(),
+            ))
+        }
+    }
+    async fn median_time_ms(&self) -> Result<u64, SignerError> {
+        Ok(self.median_time_ms)
+    }
+}
+
 #[wasm_bindgen]
 pub async fn execute(
     root: Vec<u8>,
@@ -365,6 +410,76 @@ pub async fn execute(
             match submit {
                 SubmitParams::Channel(p) => json!({"type":"submit", "params":p}),
                 _ => return Err(err("unexpected watchtower request")),
+            }
+        }
+        // Sign a watchtower payout (ExternalFundingRequired). TypeScript builds the funded
+        // transaction (payout to the tenant's own lock, fee taken from it, optional tenant coin)
+        // and checks lineage and maturity on its trusted CKB source; every fiber-lsp-sdk rule
+        // (template, lineage source, balances, outputs, fee) still runs here before anything is
+        // signed.
+        "watchtower" => {
+            let mut cells = Vec::new();
+            for entry in c["cells"].as_array().ok_or_else(|| err("missing cells"))? {
+                let point: ckb_jsonrpc_types::OutPoint = decode(entry["outPoint"].clone())?;
+                let output: ckb_jsonrpc_types::CellOutput = decode(entry["output"].clone())?;
+                cells.push((
+                    packed::OutPoint::from(point),
+                    VerifiedCell {
+                        output: output.into(),
+                        data: hex::decode(text(entry, "data")?.trim_start_matches("0x"))
+                            .map_err(err)?,
+                    },
+                ));
+            }
+            let source = &c["source"];
+            let tx_hash: fiber_types::Hash256 = decode(source["txHash"].clone())?;
+            let chain = CheckedChain {
+                cells,
+                lineage: (c["lineageOk"] == true).then_some(tx_hash),
+                mature: c["maturityOk"] == true,
+                median_time_ms: u64v(&c, "medianTime")?,
+            };
+            let destination: ckb_jsonrpc_types::Script = decode(c["destination"].clone())?;
+            let deps: Vec<ckb_jsonrpc_types::CellDep> = decode(c["cellDeps"].clone())?;
+            let extra: Vec<ckb_jsonrpc_types::OutPoint> = decode(c["additionalInputs"].clone())?;
+            let authorization = fiber_lsp_sdk::OnchainSpendAuthorization {
+                source: fiber_lsp_sdk::CommitmentReference {
+                    for_remote: source["forRemote"]
+                        .as_bool()
+                        .ok_or_else(|| err("missing forRemote"))?,
+                    version: u64v(source, "version")?,
+                    tx_hash,
+                },
+                destination: destination.into(),
+                fee_sponsor_lock: None,
+                fee: u64v(&c, "fee")?,
+                additional_inputs: extra.into_iter().map(Into::into).collect(),
+                cell_deps: deps.into_iter().map(Into::into).collect(),
+            };
+            let now = u64v(&c, "now")?;
+            let outcome = session
+                .handle_external_funding_watchtower_status(
+                    decode(c["channelId"].clone())?,
+                    decode(c["status"].clone())?,
+                    decode(c["transaction"].clone())?,
+                    authorization,
+                    &chain,
+                    now,
+                )
+                .await
+                .map_err(err)?;
+            let pending = match outcome {
+                ProcessOutcome::Idle => return envelope(&store, &session, json!({"type":"idle"})),
+                ProcessOutcome::NeedConfirmation(p) => p,
+                _ => return Err(err("unexpected watchtower outcome")),
+            };
+            match session
+                .confirm_external_funding_onchain(pending, &chain, now)
+                .await
+                .map_err(err)?
+            {
+                SubmitParams::Watchtower(p) => json!({"type":"submit", "params":p}),
+                _ => return Err(err("expected watchtower submission")),
             }
         }
         "authorizePayment" | "authorizeInvoice" | "authorizeHoldInvoice" => {
