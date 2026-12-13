@@ -52,6 +52,8 @@ export interface PaymentRecord {
   raw?: Record<string, unknown>;
   /** The bound Keysend hash and signer authorization were committed together. */
   keysendAuthorized?: true;
+  /** Hold invoice authorized by payment hash; preimage arrives later. */
+  hold?: true;
 }
 export interface TenantRecord {
   schema: 1;

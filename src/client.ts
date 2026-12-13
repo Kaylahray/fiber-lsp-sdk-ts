@@ -36,6 +36,7 @@ import {
   pubkey,
   bytesToHex,
   randomBytes,
+  hexToBytes,
 } from './utils.js';
 import { FiberLspEvent } from './types.js';
 import type { TenantRecord, OpeningRecord, PaymentRecord, RecoverySummary } from './state.js';
@@ -54,6 +55,7 @@ import type {
   ConfirmationRequest,
   NetworkConfig,
   ChainProvider,
+  HashAlgorithm,
 } from './types.js';
 const TAG = '0xffdc';
 const MAX_INVOICE_DESCRIPTION_BYTES = 639;
@@ -1090,7 +1092,12 @@ export class FiberLspClient {
           continue;
         }
         await this.action(r, {
-          action: p.info.direction === 'incoming' ? 'authorizeInvoice' : 'authorizePayment',
+          action:
+            p.info.direction === 'incoming'
+              ? p.hold && !p.preimage
+                ? 'authorizeHoldInvoice'
+                : 'authorizeInvoice'
+              : 'authorizePayment',
           channelId: p.info.channelId,
           authorization: p.authorization,
           ...(p.preimage ? { preimage: p.preimage } : {}),
@@ -1549,11 +1556,28 @@ export class FiberLspClient {
         opening.terms.udtTypeScript,
       );
       if (conflict) throw new FiberLspError('CONFLICT', conflict);
-      const preimage = randomBytes();
-      const algorithm = options.hashAlgorithm ?? 'ckb_hash';
-      const payment = paymentHash(preimage, algorithm);
-      const preimageHex = bytesToHex(preimage);
-      preimage.fill(0);
+      // Hold mode takes a caller-supplied hash and never holds the preimage.
+      const hold = options.paymentHash !== undefined;
+      const algorithm = options.hashAlgorithm ?? (hold ? 'sha256' : 'ckb_hash');
+      let payment: Hex;
+      let preimageHex: Hex | undefined;
+      if (hold) {
+        const given = options.paymentHash!;
+        hash(given);
+        payment = given;
+        check(
+          !r.payments.some(
+            (x) => x.info.paymentHash === payment && x.info.direction === 'incoming',
+          ),
+          'CONFLICT',
+          'An invoice for this payment hash already exists',
+        );
+      } else {
+        const preimage = randomBytes();
+        payment = paymentHash(preimage, algorithm);
+        preimageHex = bytesToHex(preimage);
+        preimage.fill(0);
+      }
       const authorization = this.authorization(
         network,
         payment,
@@ -1589,7 +1613,8 @@ export class FiberLspClient {
         },
         request,
         authorization,
-        preimage: preimageHex,
+        ...(preimageHex ? { preimage: preimageHex } : {}),
+        ...(hold ? { hold: true as const } : {}),
         startVersions: versions(records),
         startBalances: [toHex(balances[0]), toHex(balances[1])],
         sent: false,
@@ -1597,10 +1622,10 @@ export class FiberLspClient {
       r.payments.push(p);
       await this.save(r);
       await this.action(r, {
-        action: 'authorizeInvoice',
+        action: hold ? 'authorizeHoldInvoice' : 'authorizeInvoice',
         channelId: options.channelId,
         authorization,
-        preimage: preimageHex,
+        ...(preimageHex ? { preimage: preimageHex } : {}),
       });
       const result = await this.submitInvoice(r, p);
       if (result instanceof RpcError) throw result;
@@ -1629,6 +1654,61 @@ export class FiberLspClient {
       await this.save(r);
       this.emit(FiberLspEvent.InvoiceChanged, p.info);
       return clone(p.info) as PaymentInfo & { paymentHash: Hex; invoice: string };
+    });
+  }
+  /**
+   * Release a hold invoice once the preimage is known.
+   * Checks the preimage against the stored hash, then runs the normal release + settle path.
+   */
+  async settleHoldInvoice({
+    paymentHash: payment,
+    preimage,
+  }: {
+    paymentHash: Hex;
+    preimage: Hex;
+  }): Promise<PaymentInfo | null> {
+    hash(payment);
+    hash(preimage);
+    return this.run(async (r) => {
+      await this.sync(r);
+      const p = r.payments.find(
+        (p) => p.info.paymentHash === payment && p.info.direction === 'incoming',
+      );
+      check(p, 'NOT_FOUND', 'Hold invoice not found');
+      check(p.hold, 'INVALID_ARGUMENT', 'Not a hold invoice');
+      check(!p.info.complete, 'CONFLICT', 'Invoice is already complete');
+      const algorithm = (p.authorization?.hash_algorithm ?? 'sha256') as HashAlgorithm;
+      check(
+        paymentHash(hexToBytes(preimage), algorithm) === payment,
+        'INVALID_ARGUMENT',
+        'Preimage does not match payment hash',
+      );
+      if (!p.preimage) {
+        p.preimage = preimage;
+        await this.save(r);
+      }
+      const channels = await this.queryChannels(r);
+      return clone(await this.refreshPayment(r, p, channels));
+    });
+  }
+  /** Cancel an unpaid or held hold invoice, returning any held amount. */
+  async cancelHoldInvoice({
+    paymentHash: payment,
+  }: {
+    paymentHash: Hex;
+  }): Promise<PaymentInfo | null> {
+    hash(payment);
+    return this.run(async (r) => {
+      await this.sync(r);
+      const p = r.payments.find(
+        (p) => p.info.paymentHash === payment && p.info.direction === 'incoming',
+      );
+      check(p, 'NOT_FOUND', 'Hold invoice not found');
+      check(p.hold, 'INVALID_ARGUMENT', 'Not a hold invoice');
+      check(!p.preimage && !p.releaseStarted, 'CONFLICT', 'Release already started');
+      if (!p.info.complete) await this.rpc(r, 'cancel_invoice', { payment_hash: payment });
+      const channels = await this.queryChannels(r);
+      return clone(await this.refreshPayment(r, p, channels));
     });
   }
   async payInvoice(options: PayInvoiceOptions): Promise<PaymentInfo> {

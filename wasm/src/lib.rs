@@ -367,7 +367,7 @@ pub async fn execute(
                 _ => return Err(err("unexpected watchtower request")),
             }
         }
-        "authorizePayment" | "authorizeInvoice" => {
+        "authorizePayment" | "authorizeInvoice" | "authorizeHoldInvoice" => {
             let a = &c["authorization"];
             let terms = fiber_lsp_sdk::PaymentAuthorization {
                 payment_hash: decode(a["payment_hash"].clone())?,
@@ -384,7 +384,11 @@ pub async fn execute(
                 .channel_signer(decode(c["channelId"].clone())?)
                 .await
                 .map_err(err)?;
-            if c["action"] == "authorizeInvoice" {
+            if c["action"] == "authorizeHoldInvoice" {
+                // Third-party hold invoice, authorized by payment hash only.
+                // The preimage is checked later by the fulfill/release actions.
+                signer.authorize_hold_invoice(terms).await.map_err(err)?;
+            } else if c["action"] == "authorizeInvoice" {
                 signer
                     .authorize_invoice(terms, decode(c["preimage"].clone())?)
                     .await

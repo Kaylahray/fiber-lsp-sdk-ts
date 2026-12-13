@@ -171,6 +171,22 @@ If the selected channel is not ready, `createInvoice()` throws `NOT_READY`. Once
 
 You can also call `keysend()` to pay a node directly using its public key.
 
+#### Hold invoices
+
+Use a hold invoice when someone other than the receiver decides when the payment completes, for example a buyer who confirms delivery. A third party creates the secret preimage and gives the receiver only its SHA-256 hash. Pass that hash as `paymentHash` and the SDK creates the invoice without ever holding the preimage:
+
+```ts
+const { invoice } = await receiver.createInvoice({
+  channelId: receivingChannelId,
+  amount: 100_000_000n,
+  paymentHash, // sha256(preimage); hashAlgorithm defaults to 'sha256'
+});
+```
+
+When the payer pays, the payment stays held. Once the third party reveals the preimage, call `settleHoldInvoice({ paymentHash, preimage })`. The SDK checks the preimage against the hash before releasing anything, and a wrong preimage throws `INVALID_ARGUMENT`. To give the money back instead, call `cancelHoldInvoice({ paymentHash })` before the preimage is released.
+
+The signer authorizes a hold invoice by its hash alone, so until the preimage arrives the payment can only be held or cancelled back to the payer.
+
 ### Close a channel
 
 Once the channel is ready and both sides have settled all pending payments, call `client.closeChannel(channelId)`. Subscribe to `ChannelChanged` or call `listChannels()` periodically to track the closing progress. `closed === true` means the SDK has verified both refunds on chain. The refunds use the scripts approved when the channel was opened.

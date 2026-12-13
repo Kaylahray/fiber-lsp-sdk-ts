@@ -211,6 +211,11 @@ export interface CreateInvoiceOptions {
   finalTlcExpiryDeltaMs?: number;
   description?: string;
   hashAlgorithm?: HashAlgorithm;
+  /**
+   * Create a hold invoice for this payment hash instead of a random preimage. The SDK never sees
+   * the preimage until settleHoldInvoice is called. Defaults hashAlgorithm to sha256.
+   */
+  paymentHash?: Hex;
 }
 export interface PayInvoiceOptions {
   channelId: Hex;
