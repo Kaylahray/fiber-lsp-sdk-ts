@@ -271,6 +271,10 @@ export function verifyCloseTransaction(actual: Transaction, expected: Transactio
     'Close refund amounts, assets or scripts changed',
   );
 }
+// Fiber keeps a removed TLC in pending_tlcs (status RemoveAckConfirmed) until the next
+// commitment update. It no longer affects balances, so it must not block completing the payment.
+const isLive = (t: { status?: Record<string, string> }) =>
+  !['RemoveAckConfirmed'].includes(Object.values(t?.status ?? {})[0] ?? '');
 export function reconcilePayment(
   p: PaymentRecord,
   records: RecoverySummary[],
@@ -291,7 +295,7 @@ export function reconcilePayment(
     return false;
   if (
     !Array.isArray(rawChannel.pending_tlcs) ||
-    rawChannel.pending_tlcs.length ||
+    rawChannel.pending_tlcs.some(isLive) ||
     fromHex(rawChannel.offered_tlc_balance) !== 0n ||
     fromHex(rawChannel.received_tlc_balance) !== 0n
   )
