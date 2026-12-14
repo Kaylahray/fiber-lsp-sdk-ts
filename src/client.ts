@@ -28,9 +28,10 @@ import {
   outboundRemovedByRemote,
 } from './verification.js';
 import {
+  WATCHTOWER_FEE,
+  coinNeeded,
   fundWatchtowerTemplate,
   needsCoin,
-  occupiedCapacity,
   sameExceptWalletWitnesses,
   findCommitmentSource,
 } from './watchtower.js';
@@ -829,11 +830,29 @@ export class FiberLspClient {
     const template = status.content.transaction as Transaction;
     const required =
       status.required_expiry_since == null ? null : BigInt(status.required_expiry_since);
-    const usesCoin = needsCoin(template, wallet.lock, required);
+    // A token (UDT) payout is sized from the source cell's CKB, so read inputs[0] first.
+    const first = template.inputs[0];
+    check(first, 'VERIFICATION', 'Watchtower template has no input');
+    const sourceCell = await this.chain.getLiveCell(first.previous_output, network);
+    check(sourceCell, 'NOT_READY', 'Watchtower input is not live');
+    const sourceCapacity = BigInt(sourceCell.output.capacity);
+    const usesCoin = needsCoin(template, wallet.lock, required, WATCHTOWER_FEE, sourceCapacity);
     const coin = usesCoin
-      ? await this.wait(wallet.findCoin(occupiedCapacity(wallet.lock), network))
+      ? await this.wait(
+          wallet.findCoin(
+            coinNeeded(template, wallet.lock, sourceCapacity, WATCHTOWER_FEE),
+            network,
+          ),
+        )
       : null;
-    const funded = fundWatchtowerTemplate(template, wallet.lock, required, coin);
+    const funded = fundWatchtowerTemplate(
+      template,
+      wallet.lock,
+      required,
+      coin,
+      WATCHTOWER_FEE,
+      sourceCapacity,
+    );
     let tx = funded.transaction;
     // Which signed commitment this claim spends from, walking back along inputs[0] on our own
     // chain view.
@@ -865,6 +884,8 @@ export class FiberLspClient {
         fee: funded.fee,
         destination: wallet.lock,
         usesCoin,
+        udtTypeScript: funded.udtTypeScript,
+        tokens: funded.tokens,
       },
     });
     if (funded.additionalInputs.length) {
@@ -1437,8 +1458,11 @@ export class FiberLspClient {
             `Funding ${field} must be a nonnegative bigint`,
           );
         }
+        // A token (UDT) account may hold none of the tenant's own tokens: Fiber takes the
+        // account's CKB reserve from the opener's CKB, not from the token amount
+        // (channel.rs get_funding_and_reserved_amount), so only the other side's tokens go in.
         check(
-          terms.fundingAmount > 0n &&
+          (terms.udtTypeScript ? terms.fundingAmount >= 0n : terms.fundingAmount > 0n) &&
             terms.remoteFundingAmount >= 0n &&
             terms.maxFundingFee >= 0n &&
             terms.maxWalletDebit >= 0n,

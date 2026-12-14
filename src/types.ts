@@ -272,6 +272,9 @@ interface ConfirmationDetails {
     fee: bigint;
     destination: Script;
     usesCoin: boolean;
+    /** For a token (UDT) account: the token's type script and amount claimed; null for CKB. */
+    udtTypeScript: Script | null;
+    tokens: bigint | null;
   };
 }
 export type ConfirmationRequest = {

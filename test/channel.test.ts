@@ -266,3 +266,33 @@ test('declining a signing confirmation pauses automatic prompts until an explici
     await h.lsp.cleanup(h.f.tenantId);
   }
 });
+test('a token account may hold none of the tenant tokens; a CKB account must hold some', async () => {
+  const udt = {
+    code_hash: `0x${'25'.repeat(32)}`,
+    hash_type: 'type',
+    args: `0x${'05'.repeat(32)}`,
+  } as const;
+  const h = await channelHarness({
+    handler(method) {
+      if (method === 'open_channel_with_external_funding') throw Error('stop after the request');
+    },
+  });
+  try {
+    const terms = await h.wallet.getFundingTerms(undefined as never);
+    const zeroCkb = { ...h.wallet, getFundingTerms: async () => ({ ...terms, fundingAmount: 0n }) };
+    await assert.rejects(h.client.openChannel({ wallet: zeroCkb }), /Invalid funding limits/);
+    const zeroToken = {
+      ...h.wallet,
+      getFundingTerms: async () => ({ ...terms, fundingAmount: 0n, udtTypeScript: udt }),
+    };
+    await assert.rejects(h.client.openChannel({ wallet: zeroToken }), /RPC request failed/);
+    const request = h.calls.find(([m]) => m === 'open_channel_with_external_funding')![1] as {
+      funding_amount: string;
+      funding_udt_type_script: unknown;
+    };
+    assert.equal(request.funding_amount, '0x0');
+    assert.deepEqual(request.funding_udt_type_script, udt);
+  } finally {
+    await h.lsp.cleanup(h.f.tenantId);
+  }
+});
