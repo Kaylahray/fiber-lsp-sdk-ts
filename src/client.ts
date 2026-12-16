@@ -66,6 +66,7 @@ import type {
   KeysendOptions,
   ConfirmationRequest,
   NetworkConfig,
+  FundingTerms,
   ChainProvider,
   HashAlgorithm,
   Transaction,
@@ -631,6 +632,12 @@ export class FiberLspClient {
             remoteBalance = 0n;
           }
         }
+      } else if (o.proposal && !['ready', 'closing', 'closed', 'failed'].includes(o.stage)) {
+        // Fiber removes an opening that was never funded (e.g. its external funding timed out). Keep
+        // asking for it and every sync fails with "channel not found"; nothing was funded, so drop it.
+        o.stage = 'failed';
+        o.failureReason = 'The LSP no longer has this opening';
+        state = 'failed';
       }
       const old = o.info;
       const candidate: ChannelInfo = {
@@ -1437,6 +1444,22 @@ export class FiberLspClient {
       );
       if (!opening && !newChannel) opening = r.openings.at(-1);
       if (opening && ['closed', 'failed'].includes(opening.stage)) opening = undefined;
+      // An opening saved before terms could carry commitmentCellDeps: take it from the wallet's current terms
+      // for the same asset, so a retry sizes the commitment fee as Fiber does.
+      if (
+        opening &&
+        !['ready', 'closing'].includes(opening.stage) &&
+        opening.terms.commitmentCellDeps === undefined
+      ) {
+        const fresh = await this.wait(wallet.getFundingTerms(r.info.fiberLsp.network));
+        if (
+          fresh.commitmentCellDeps !== undefined &&
+          JSON.stringify(fresh.udtTypeScript ?? null) === JSON.stringify(opening.terms.udtTypeScript ?? null)
+        ) {
+          opening.terms.commitmentCellDeps = fresh.commitmentCellDeps;
+          await this.save(r);
+        }
+      }
       if (!opening) {
         check(
           !channels.some(
@@ -1521,7 +1544,7 @@ export class FiberLspClient {
         await this.action(r, {
           action: 'beginOpening',
           request,
-          network: rpcNetwork(r.info.fiberLsp.network),
+          network: rpcNetwork(openingNetwork(r.info.fiberLsp.network, terms)),
         });
       }
       if (opening.stage === 'ready' || opening.stage === 'closing') {
@@ -1559,7 +1582,7 @@ export class FiberLspClient {
           request: opening.request,
           result: proposal,
           inputs: approved,
-          network: rpcNetwork(r.info.fiberLsp.network),
+          network: rpcNetwork(openingNetwork(r.info.fiberLsp.network, opening.terms)),
         });
         // Each opening lane can become available as soon as the previous one is submitted.
         for (let lane = 0; lane < 2; lane++) {
@@ -2145,4 +2168,14 @@ export class FiberLspClient {
     this.onCleanup?.(this.cleanupPromise);
     return this.cleanupPromise;
   }
+}
+
+/**
+ * The network for one opening. A tenant can open accounts in different assets, and Fiber puts a different number
+ * of code cells in each one's commitment transaction (a UDT adds its own), which sizes the commitment fee.
+ */
+function openingNetwork(network: NetworkConfig, terms: FundingTerms): NetworkConfig {
+  return terms.commitmentCellDeps === undefined
+    ? network
+    : { ...network, commitmentCellDeps: terms.commitmentCellDeps };
 }

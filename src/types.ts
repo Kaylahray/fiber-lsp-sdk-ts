@@ -139,6 +139,8 @@ export interface FundingTerms {
   remoteFundingAmount: bigint;
   tlcExpiryDeltaMs?: number;
   closeFeeRate?: bigint;
+  /** Code cells in this account's commitment transaction, when it differs from the tenant network's. */
+  commitmentCellDeps?: number;
 }
 export interface FundingWallet {
   getFundingTerms(network: NetworkConfig): Promise<FundingTerms>;
