@@ -294,31 +294,127 @@ export function outboundRemovedByRemote(
       REMOVED_BY_REMOTE.includes(t.status?.Outbound ?? ''),
   );
 }
+const sameHash = (a: string | null | undefined, b: string | null | undefined) =>
+  !!a && !!b && a.toLowerCase() === b.toLowerCase();
+/** A payment still held in the account: its TLC sits in the latest signed commitments. */
+export interface HeldPayment {
+  paymentHash: Hex;
+  amount: bigint;
+  incoming: boolean;
+}
+/**
+ * The account's balances with every held payment added back to the side it came from: what Fiber itself
+ * reports as `local_balance` / `remote_balance` (its signed commitments leave pending TLCs out of both).
+ * Both lanes must be signed with the same held payments, and every held payment must be one of ours:
+ * `incoming(hash)` says whether it is paid to us, or `undefined` when it is unknown. Returns null while the
+ * lanes are not steady (an update half signed) or a held payment is not ours. With nothing held this is
+ * exactly `settled`.
+ */
+export function baseBalances(
+  records: RecoverySummary[],
+  incoming: (paymentHash: Hex) => boolean | undefined,
+  /** false: only our own latest commitment counts (the channel `ready` check, as before). */
+  bothLanes = true,
+): { balances: [bigint, bigint]; held: HeldPayment[] } | null {
+  const a = latest(records, false),
+    b = latest(records, true);
+  if (!a || !b || !a.complete) return null;
+  const key = (t: { paymentHash: Hex; amount: Hex }) =>
+    `${t.paymentHash.toLowerCase()}:${fromHex(t.amount)}`;
+  if (
+    bothLanes &&
+    (a.localAmount !== b.localAmount ||
+      a.remoteAmount !== b.remoteAmount ||
+      canonical(a.tlcs.map(key).sort()) !== canonical(b.tlcs.map(key).sort()))
+  )
+    return null;
+  let local = fromHex(a.localAmount),
+    remote = fromHex(a.remoteAmount);
+  const held: HeldPayment[] = [];
+  for (const t of a.tlcs) {
+    const toUs = incoming(t.paymentHash);
+    if (toUs === undefined || held.some((h) => sameHash(h.paymentHash, t.paymentHash))) return null;
+    const amount = fromHex(t.amount);
+    if (toUs) remote += amount;
+    else local += amount;
+    held.push({ paymentHash: t.paymentHash, amount, incoming: toUs });
+  }
+  return { balances: [local, remote], held };
+}
+/** Direction of one of our payments by hash, for `baseBalances`. */
+export const directionOf =
+  (payments: PaymentRecord[], channelId: Hex) =>
+  (paymentHash: Hex): boolean | undefined => {
+    const q = payments.find(
+      (q) => q.info.channelId === channelId && sameHash(q.info.paymentHash, paymentHash),
+    );
+    return q ? q.info.direction === 'incoming' : undefined;
+  };
+/**
+ * Does the LSP's channel report agree with our signed records? Its balances leave held payments in, and it
+ * lists their totals separately; its live pending TLCs must be exactly the held payments.
+ */
+export function matchesChannel(
+  base: { balances: [bigint, bigint]; held: HeldPayment[] },
+  rawChannel: Record<string, any>,
+  opening: OpeningRecord,
+  /** false: balances only (the channel `ready` check, as before); true also checks the held payments. */
+  strict = true,
+): boolean {
+  const context = opening.proposal!.opening_context;
+  const udt = !!opening.terms.udtTypeScript;
+  const sum = (toUs: boolean) =>
+    base.held.filter((h) => h.incoming === toUs).reduce((s, h) => s + h.amount, 0n);
+  const balancesMatch =
+    fromHex(rawChannel.local_balance) + (udt ? 0n : fromHex(context.local_reserved_ckb_amount)) ===
+      base.balances[0] &&
+    fromHex(rawChannel.remote_balance) +
+      (udt ? 0n : fromHex(context.remote_reserved_ckb_amount)) ===
+      base.balances[1];
+  if (!strict || !balancesMatch) return balancesMatch;
+  if (
+    fromHex(rawChannel.offered_tlc_balance ?? '0x0') !== sum(false) ||
+    fromHex(rawChannel.received_tlc_balance ?? '0x0') !== sum(true) ||
+    !Array.isArray(rawChannel.pending_tlcs)
+  )
+    return false;
+  const live = rawChannel.pending_tlcs
+    .filter(isLive)
+    .map((t: { payment_hash?: string }) => String(t?.payment_hash ?? '').toLowerCase())
+    .sort();
+  return canonical(live) === canonical(base.held.map((h) => h.paymentHash.toLowerCase()).sort());
+}
+/**
+ * How much a payment that is no longer held moved our side, or undefined while that is not known yet.
+ * Incoming: our own decision (released, or cancelled). Outgoing: the LSP's final status (Success, or Failed:
+ * the remote side removed it).
+ */
+function outcome(q: PaymentRecord): bigint | undefined {
+  const amount = fromHex(q.authorization?.amount);
+  if (q.info.direction === 'incoming') {
+    if (q.resolution === 'cancel') return 0n;
+    return q.resolution === 'fulfill' || q.releaseStarted ? amount : undefined;
+  }
+  if (q.info.status === 'Success') return -amount;
+  return q.info.status === 'Failed' ? 0n : undefined;
+}
+/**
+ * Is payment `p` finished, with the account's balance moved by exactly what it should? Several payments,
+ * incoming and outgoing, may be held at once (each one is authorized on its own by the signer), so the check is over all
+ * of them: the base balance (held payments added back) must have moved since `p` started by exactly the
+ * payments released since then, counted from each one's own authorization. Cancelled ones move nothing.
+ * With one payment at a time this is the original check: settled lanes and `start ± amount`.
+ */
 export function reconcilePayment(
   p: PaymentRecord,
   records: RecoverySummary[],
   rawChannel: Record<string, any>,
   opening: OpeningRecord,
+  payments: PaymentRecord[] = [p],
 ): boolean {
-  const balances = settled(records);
-  if (!balances) return false;
-  const context = opening.proposal!.opening_context;
-  const udt = !!opening.terms.udtTypeScript;
-  if (
-    fromHex(rawChannel.local_balance) + (udt ? 0n : fromHex(context.local_reserved_ckb_amount)) !==
-      balances[0] ||
-    fromHex(rawChannel.remote_balance) +
-      (udt ? 0n : fromHex(context.remote_reserved_ckb_amount)) !==
-      balances[1]
-  )
-    return false;
-  if (
-    !Array.isArray(rawChannel.pending_tlcs) ||
-    rawChannel.pending_tlcs.some(isLive) ||
-    fromHex(rawChannel.offered_tlc_balance) !== 0n ||
-    fromHex(rawChannel.received_tlc_balance) !== 0n
-  )
-    return false;
+  const channelId = p.info.channelId;
+  const now = baseBalances(records, directionOf(payments, channelId));
+  if (!now || !matchesChannel(now, rawChannel, opening)) return false;
   const amount = fromHex(p.authorization?.amount);
   const hash = p.info.paymentHash;
   const seen = [false, true].every((lane, i) =>
@@ -326,18 +422,35 @@ export function reconcilePayment(
       (r) =>
         r.forRemote === lane &&
         fromHex(r.version) > fromHex(p.startVersions[i]) &&
-        r.tlcs.some((t) => t.paymentHash === hash && fromHex(t.amount) === amount),
+        r.tlcs.some((t) => sameHash(t.paymentHash, hash) && fromHex(t.amount) === amount),
     ),
   );
   if (!seen) return false;
+  if (now.held.some((h) => sameHash(h.paymentHash, hash))) return false; // still held
   if (p.info.direction === 'incoming' && p.resolution !== 'cancel' && !p.releaseStarted)
     return false;
-  // Each operation starts from settled lanes; this also checks the exact final
-  // balance transition instead of treating a server Success/Paid as completion.
-  const delta = p.resolution === 'cancel' ? 0n : p.info.direction === 'incoming' ? amount : -amount;
+  // Every payment held when `p` started, or added after, and no longer held has moved the base balance
+  // since then (one finished before `p` started is already in p's start balances). Each must be resolved
+  // here first: a TLC that left without our fulfillment or cancellation is not accounted for yet.
+  const start = fromHex(p.startVersions[0]);
+  let delta = 0n;
+  for (const q of payments) {
+    const qh = q.info.paymentHash;
+    if (!qh || q.info.channelId !== channelId) continue;
+    const since = records.some(
+      (r) =>
+        !r.forRemote &&
+        fromHex(r.version) >= start &&
+        r.tlcs.some((t) => sameHash(t.paymentHash, qh)),
+    );
+    if (!since || now.held.some((h) => sameHash(h.paymentHash, qh))) continue;
+    const moved = outcome(q);
+    if (moved === undefined) return false;
+    delta += moved;
+  }
   return (
-    balances[0] === fromHex(p.startBalances[0]) + delta &&
-    balances[1] === fromHex(p.startBalances[1]) - delta
+    now.balances[0] === fromHex(p.startBalances[0]) + delta &&
+    now.balances[1] === fromHex(p.startBalances[1]) - delta
   );
 }
 export function rpcNetwork(network: NetworkConfig): Record<string, unknown> {

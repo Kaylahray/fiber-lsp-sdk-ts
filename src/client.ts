@@ -21,6 +21,9 @@ import {
   sameRaw,
   stateName,
   settled,
+  baseBalances,
+  directionOf,
+  matchesChannel,
   versions,
   reconcilePayment,
   rpcNetwork,
@@ -592,12 +595,15 @@ export class FiberLspClient {
         } else if (name === 'ChannelReady' && o.proposal) {
           ready = await fundingConfirmed(this.chain, o, r.info.fiberLsp.network);
           if (ready) {
+            // Our signed balances must agree with the LSP's. Held payments are left out of the signed ones
+            // and kept in the LSP's, so compare with every held payment (each one ours) added back.
             const records = await this.records(r, o.proposal.channel_id);
-            ready =
-              !!latest(records, false)?.complete &&
-              !!latest(records, true) &&
-              localBalance === fromHex(c.local_balance) &&
-              remoteBalance === fromHex(c.remote_balance);
+            const base = baseBalances(
+              records,
+              directionOf(r.payments, o.proposal.channel_id),
+              false,
+            );
+            ready = !!base && matchesChannel(base, c, o, false);
           }
           if (ready && o.stage !== 'closing') o.stage = 'ready';
         } else if (name === 'Closed' && o.close && o.proposal && c.shutdown_transaction_hash) {
@@ -1208,7 +1214,7 @@ export class FiberLspClient {
         (p.resolution === 'cancel' && records.some((v) => v.tlcs.some((t) => t.paymentHash === id)))
       ) {
         p.info.complete =
-          reconcilePayment(p, records, c, opening) &&
+          reconcilePayment(p, records, c, opening, r.payments) &&
           (await fundingConfirmed(this.chain, opening, r.info.fiberLsp.network));
       } else if (failed) {
         p.info.complete = !records.some((v) => v.tlcs.some((t) => t.paymentHash === id));
@@ -1662,6 +1668,13 @@ export class FiberLspClient {
       return clone(o.info);
     });
   }
+  /**
+   * Checks before a new payment. Several payments may be held at once: the signer authorizes each one on its
+   * own, and completion checks the balance over all of them (reconcilePayment). An invoice we create may start
+   * while incoming ones are open or outgoing ones are held. A new outgoing payment may start only while every
+   * open outgoing one is held in both signed commitments, so one in flight (outcome unknown) is never raced.
+   * The balance checks use our signed balances, which leave held payments out, so held money is not spent twice.
+   */
   private async paymentContext(
     r: TenantRecord,
     channelId: Hex,
@@ -1672,14 +1685,24 @@ export class FiberLspClient {
       'NOT_READY',
       'Selected channel is not ready',
     );
+    const open = r.payments.filter((p) => !p.info.complete);
+    const records = await this.records(r, channelId);
+    const base = baseBalances(records, directionOf(r.payments, channelId));
+    const same = (a: string | null | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
+    const held = (p: PaymentRecord) =>
+      p.info.channelId === channelId &&
+      !!base?.held.some((h) => !h.incoming && same(p.info.paymentHash, h.paymentHash));
     check(
-      !r.payments.some((p) => !p.info.complete),
+      open.every((p) => p.info.direction === 'incoming' || held(p)),
       'CONFLICT',
       'Resolve the existing payment or invoice before starting another operation',
     );
-    const records = await this.records(r, channelId);
-    const balances = settled(records);
-    check(balances, 'NOT_READY', 'Commitment lanes are not fully settled');
+    check(
+      base && base.held.every((h) => open.some((p) => same(p.info.paymentHash, h.paymentHash))),
+      'NOT_READY',
+      'Commitment lanes are not fully settled',
+    );
+    const balances = base.balances;
     check(
       await fundingConfirmed(this.chain, opening, r.info.fiberLsp.network),
       'VERIFICATION',
