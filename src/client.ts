@@ -1343,6 +1343,12 @@ export class FiberLspClient {
     await this.resume(r, channels);
     for (const p of r.payments.filter((p) => !p.info.complete))
       await this.refreshPayment(r, p, channels);
+    for (const o of r.openings)
+      if (o.proposal)
+        await this.repriceClose(r, o.proposal.channel_id).catch((e) => {
+          // Not approved now (the app approves only the close it asked for): keep it for that request.
+          if (!(e instanceof FiberLspError && e.code === 'REJECTED')) throw e;
+        });
     await this.processSignatures(r);
     await this.processWatchtower(r);
     if (r.revision !== revision) {
@@ -1454,7 +1460,8 @@ export class FiberLspClient {
         const fresh = await this.wait(wallet.getFundingTerms(r.info.fiberLsp.network));
         if (
           fresh.commitmentCellDeps !== undefined &&
-          JSON.stringify(fresh.udtTypeScript ?? null) === JSON.stringify(opening.terms.udtTypeScript ?? null)
+          JSON.stringify(fresh.udtTypeScript ?? null) ===
+            JSON.stringify(opening.terms.udtTypeScript ?? null)
         ) {
           opening.terms.commitmentCellDeps = fresh.commitmentCellDeps;
           await this.save(r);
@@ -1690,6 +1697,34 @@ export class FiberLspClient {
       await this.sync(r);
       return clone(o.info);
     });
+  }
+  /**
+   * A close approved before makeClose priced each account's own code cells may hold a fee Fiber never
+   * charges, so the signer refuses Fiber's close every time. Approve the fee Fiber charges, before signing.
+   */
+  private async repriceClose(r: TenantRecord, channelId: Hex): Promise<void> {
+    const o = r.openings.find((x) => x.proposal?.channel_id === channelId);
+    if (!o?.close || o.stage !== 'closing' || o.close.hash) return;
+    const balances: [bigint, bigint] = [o.close.localAmount, o.close.remoteAmount];
+    const fee = fromHex(makeClose(o, balances, r.info.fiberLsp.network).fee);
+    if (fee === o.close.fee) return;
+    check(fee <= o.terms.maxFundingFee, 'VERIFICATION', 'Close fee exceeds approved limit');
+    await this.confirm({
+      tenantId: this.tenantId,
+      kind: 'closeChannel',
+      channelId,
+      operationId: o.operationId,
+      details: {
+        fee,
+        localAmount: balances[0],
+        remoteAmount: balances[1],
+        shutdownScript: o.terms.shutdownScript,
+        udtTypeScript: o.terms.udtTypeScript ?? null,
+      },
+    });
+    o.close.fee = fee;
+    await this.save(r);
+    await this.action(r, { action: 'close', channelId, fee: toHex(fee) });
   }
   /**
    * Checks before a new payment. Several payments may be held at once: the signer authorizes each one on its

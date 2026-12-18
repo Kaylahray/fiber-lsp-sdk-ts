@@ -234,12 +234,18 @@ export function makeClose(
 ): { fee: Hex; transaction: Transaction } {
   const proposal = opening.proposal!;
   const context = proposal.opening_context;
+  // Fiber's close carries the funding lock's code cells plus a token's own, the same extra count as the
+  // commitment. A tenant registered with a token network keeps that token's cells last in its saved
+  // network, so a plain CKB account (fewer commitment code cells) drops them, or its fee is priced too high.
+  const fewer =
+    network.commitmentCellDeps - (opening.terms.commitmentCellDeps ?? network.commitmentCellDeps);
+  const deps = fewer > 0 ? network.fundingCellDeps.slice(0, -fewer) : network.fundingCellDeps;
   return closeTemplate({
     funding: proposal.unsigned_funding_tx,
     localScript: opening.terms.shutdownScript,
     remoteScript: context.remote_shutdown_script,
     asset: opening.terms.udtTypeScript ?? null,
-    deps: network.fundingCellDeps,
+    deps,
     feeRate: toHex(opening.terms.closeFeeRate ?? opening.terms.fundingFeeRate),
     localAmount: toHex(balances[0]),
     remoteAmount: toHex(balances[1]),
